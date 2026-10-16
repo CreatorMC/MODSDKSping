@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import mod.client.extraClientApi as clientApi
 
+from SpringTaskScripts.modCommon.modConfig import MOD_NAMESPACE
 from .BaseDB import BaseDB, DB_CHANGE_EVENT
 from .dto.DBDTO import DBDTO
 from .dto.ResponseBatchDTO import ResponseBatchDTO
@@ -9,6 +10,9 @@ from .utils.MessageQueue import MessageQueue
 from ..Network.NotifyManage import NotifyToServer, AllowNotify
 from ..Network.client.NotifyClient import NotifyClient
 from ..core.log.Log import logger
+
+
+PRIVATE_CONVERT_LOCK_KEY = '__modsdkspring_db_private_convert_lock_key__'
 
 
 class ClientDB(BaseDB):
@@ -36,6 +40,13 @@ class ClientDB(BaseDB):
         # 用于解决山头环境下，客户端数据未按存档隔离的问题
         self._clearPrivateKeys = None
         self._clearPublicKeys = None
+        self._clearAfterFunc = None
+
+        # 用于订阅转换的钩子函数
+        self._hook = None
+        self._hookKeys = None
+        self._privateConvertLockKey = ''
+        self._privateConvertLockWaitKeys = set()
 
         # 订阅的 key
         self._subscribe = ''
@@ -118,6 +129,20 @@ class ClientDB(BaseDB):
             dto.extraValue = extraValue
         self._pushAndSendDTO(dto)
 
+    def _syncDelete(self, key, isPrivate=False, extraValue=None):
+        # type: (str, bool, dict) -> bool
+        """
+        同步删除数据，不经过服务端，无事件广播，重置版本号，仅供框架内部在特殊情况下调用
+        """
+        dto = self._get(key, self.getUID() if isPrivate else '')
+        dto.value = {}
+        dto.operation = DBDTO.DELETE
+        dto.version = 0
+        if isinstance(extraValue, dict):
+            dto.extraValue = extraValue
+        key = dto.key + dto.uid
+        return self.set(key, dto.parseToSave(), False)
+
     def update(self, key, subkey, value, isPrivate=False, extraValue=None):
         # type: (str, str, any, bool, dict) -> None
         """
@@ -167,13 +192,14 @@ class ClientDB(BaseDB):
         dto.operation = DBDTO.SELECT
         return dto.value
 
-    def subscribe(self, preKey, clearPrivateKeys=None, clearPublicKeys=None):
-        # type: (str, 'list | None', 'list | None') -> None
+    def subscribe(self, preKey, clearPrivateKeys=None, clearPublicKeys=None, clearAfterFunc=None):
+        # type: (str, 'list | None', 'list | None', 'None | callable') -> None
         """
         客户端订阅数据
         preKey: 订阅的 key 的前缀
         clearPrivateKeys: 当服务端无私有数据时，要清空的私有静态 key（私有 key 的末尾会自动拼接 uid，无需显式拼接）
         clearPublicKeys: 当服务端无共享数据时，要清空的共享静态 key
+        clearAfterFunc: 清空私有静态 key 后客户端调用的函数，可用做数据初始化。clearAfterFunc 会传入一个 set 类型的参数 convertSet，存储所有已进行过数据转换的 key（末尾不加 uid），clearAfterFunc 函数可以根据此参数决定哪些 key 的数据被初始化。
         备注：订阅后，客户端会在 OnLocalPlayerStopLoading 事件触发后，将本地玩家的 UID 发送至服务端，以获取玩家私有数据
         订阅的数据必须为使用 insert、delete、update 方法保存的数据，否则将会引发错误
         推荐在客户端系统调用 __init__ 方法时进行订阅
@@ -181,6 +207,34 @@ class ClientDB(BaseDB):
         self._subscribe = preKey
         self._clearPrivateKeys = list(clearPrivateKeys) if clearPrivateKeys else None
         self._clearPublicKeys = list(clearPublicKeys) if clearPublicKeys else None
+        self._clearAfterFunc = clearAfterFunc
+
+    # noinspection PyMethodMayBeStatic
+    def _subscribeConvertHook(self, key, value, uid=''):
+        # type: ('ClientDB', str, any, str) -> '(DBDTO | None)'
+        """
+        默认的订阅数据钩子函数
+        """
+        if isinstance(value, dict):
+            return DBDTO(key, value, 0, uid)
+        return None
+
+    def subscribeConvert(self, preKey, clearPrivateKeys=None, clearPublicKeys=None, clearAfterFunc=None, hook=_subscribeConvertHook, hookKeys=None):
+        """
+        客户端订阅数据并进行数据格式转换（针对仅保存在客户端的私有数据，希望也保存在服务端并保持同步）
+        适用于将已上线的未使用此框架处理的数据，纳入此框架的管理
+        preKey: 订阅的 key 的前缀
+        clearPrivateKeys: 当服务端无私有数据时，要清空的私有静态 key（私有 key 的末尾会自动拼接 uid，无需显式拼接）
+        clearPublicKeys: 当服务端无共享数据时，要清空的共享静态 key
+        clearAfterFunc: 清空共享静态 key 后客户端调用的函数，可用做数据初始化
+        hook: 进行数据格式转换时使用的钩子函数
+        hookKeys: 需要使用 hook 函数转换的 key，一般情况下与 clearPrivateKeys 的值相同
+        备注：订阅后，框架会在玩家刚进入存档，收到框架内由服务端发来的清空数据请求时，调用 hook 函数对 hookKeys 对应的数据进行转换，并进行双端同步
+        推荐在客户端系统调用 __init__ 方法时进行订阅
+        """
+        self.subscribe(preKey, clearPrivateKeys, clearPublicKeys, clearAfterFunc)
+        self._hook = hook
+        self._hookKeys = list(hookKeys)
 
     def getUID(self):
         # type: () -> str
@@ -261,6 +315,12 @@ def _receiveServerDBMessage(event):
     if responseDTO.result:
         # 服务端更新成功，客户端保存
         clientDB._set(newDTO)
+        if oldDTO and oldDTO.extraValue.get(PRIVATE_CONVERT_LOCK_KEY, False):
+            clientDB._privateConvertLockWaitKeys.discard(newDTO.key)
+            if clientDB._privateConvertLockKey and not clientDB._privateConvertLockWaitKeys:
+                clientDB.set(clientDB._privateConvertLockKey, {'lock': True}, False)
+                clientDB._privateConvertLockKey = ''
+                logger.info("客户端旧数据迁移完成, 命名空间: %s", MOD_NAMESPACE)
     elif oldDTO:
         # 服务端更新失败，客户端根据操作类型进行合并
         oldDTO.mergeDTO(newDTO)
@@ -306,9 +366,45 @@ def _receiveFromServerEmptyDBMessage(event):
     """
     isPrivate = event['isPrivate']
 
+    # 进行了私有数据迁移的 key
+    convertSet = set()
+
+    # 标记已进行过私有数据迁移的文件 key
+    lockKey = MOD_NAMESPACE + '_' + clientDB._subscribe + '_db_private_lock'
+    lockDict = clientDB.get(lockKey, False)
+
+    # 私有数据进行迁移，纳入框架管理
+    if isPrivate and clientDB._hookKeys and (not lockDict):
+        uid = clientDB.getUID()
+        for key in clientDB._hookKeys:
+            oldDict = clientDB.get(key, False)
+            if oldDict:
+                dbDTO = clientDB._hook(clientDB, key, oldDict, uid)
+                if dbDTO:
+                    clientDB.insert(dbDTO.key, dbDTO.value, True, {PRIVATE_CONVERT_LOCK_KEY: True})
+                    convertSet.add(dbDTO.key)
+                    logger.info("客户端数据迁移，纳入框架管理 key: %s", dbDTO.key + dbDTO.uid)
+
+        # 等迁移数据被服务端确认并回写客户端后，再打标记，避免中途退出导致旧数据丢失
+        if convertSet:
+            clientDB._privateConvertLockKey = lockKey
+            clientDB._privateConvertLockWaitKeys = set(convertSet)
+
     # 清空静态 key
     keys = clientDB._clearPrivateKeys if isPrivate else clientDB._clearPublicKeys
     if keys:
+        isClear = False
         for key in keys:
-            clientDB.delete(key, isPrivate)
-            logger.info("客户端收到同步数据, 清空数据 key: %s", (key + clientDB.getUID()) if isPrivate else key)
+            if key not in convertSet:
+                clientDB._syncDelete(key, isPrivate)
+                logger.info("客户端收到同步数据, 清空数据 key: %s", (key + clientDB.getUID()) if isPrivate else key)
+                isClear = True
+
+        # 当有私有数据被清空时，客户端可以通过传入的函数自行初始化数据
+        if isClear and isPrivate and callable(clientDB._clearAfterFunc):
+            clientDB._clearAfterFunc(convertSet)
+            logger.info("客户端执行 clearAfterFunc 完毕. 命名空间: %s", MOD_NAMESPACE)
+
+        # 释放内存
+        clientDB._clearPrivateKeys = None
+        clientDB._clearPublicKeys = None

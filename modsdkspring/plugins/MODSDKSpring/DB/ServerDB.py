@@ -72,7 +72,7 @@ class ServerDB(BaseDB):
             })
             return True, dto
 
-        logger.error("版本不一致！")
+        logger.warning("版本不一致！key: %s", dto.key)
         return False, nowDTO
 
     def _get(self, key, uid):
@@ -241,7 +241,7 @@ class ServerDB(BaseDB):
 
     def subscribeConvert(self, preKey, hook=_subscribeConvertHook):
         """
-        服务端订阅数据并进行数据格式转换
+        服务端订阅数据并进行数据格式转换（针对存储在服务端并且客户端也同样有一份的数据）
         适用于将已上线的未使用此框架处理的数据，纳入此框架的管理
         preKey: 订阅的 key 的前缀
         hook: 进行数据格式转换时使用的钩子函数
@@ -277,9 +277,9 @@ class ServerDB(BaseDB):
                                 self.set(key, self._dictToSafeJsonStr(dto.parseToSave()), False)
                                 isHook = True
 
-                    # 优化，不让一个网络包过大（限制在 512 KB 多一点）
+                    # 优化，不让一个网络包过大（限制在 100 KB 多一点）
                     memorySize = MemoryUtil.getMemorySize(batch)
-                    if memorySize >= 512 * 1024:
+                    if memorySize >= 100 * 1024:
                         logger.info("服务端发送同步共享数据大小: %s KB", memorySize / 1024.0)
                         NotifyToClient(playerId, '_receiveFromServerBatchDBMessage', ResponseBatchDTO(True, batch, playerId).parseToDict())
                         isSend = True
@@ -381,9 +381,9 @@ def _receiveClientUIDDBMessage(event):
                             serverDB.set(_key + uid, serverDB._dictToSafeJsonStr(dto.parseToSave()), False)
                             isHook = True
 
-                # 优化，不让一个网络包过大（限制在 512 KB 多一点）
+                # 优化，不让一个网络包过大（限制在 100 KB 多一点）
                 memorySize = MemoryUtil.getMemorySize(batch)
-                if memorySize >= 512 * 1024:
+                if memorySize >= 100 * 1024:
                     logger.info("服务端发送同步私有数据大小: %s KB", memorySize / 1024.0)
                     NotifyToClient(playerId, '_receiveFromServerBatchDBMessage', ResponseBatchDTO(True, batch, playerId).parseToDict())
                     isSend = True
